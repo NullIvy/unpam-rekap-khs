@@ -10,7 +10,7 @@ Panel muncul di pojok kanan bawah halaman KHS. Bagian atas berisi ringkasan IPK,
 
 ![Panel rekap](screenshots/panel.png)
 
-> Tangkapan layar di atas memakai data yang sudah disamarkan.
+> Tangkapan layar di atas memakai data contoh, bukan data mahasiswa asli.
 
 ## Tentang Proyek Ini
 
