@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         UNPAM Rekap KHS & Kehadiran
+// @name         UNPAM Rekap Akademik
 // @namespace    unpam-rekap
-// @version      2.1
-// @description  Rekap nilai (KHS) & kehadiran milik sendiri, semua semester sekali klik + deteksi matkul berisiko ngulang. Read-only, data lokal.
+// @version      3.0
+// @description  Rekap nilai/IPK semua semester + presensi semua matkul (deteksi absen & yang belum diinput dosen). Read-only, data lokal.
 // @match        https://my.unpam.ac.id/*
 // @run-at       document-start
 // @grant        none
@@ -14,7 +14,7 @@
 (function () {
   'use strict';
   const KEY = 'unpamRekap.v2';
-  const load = () => { try { return JSON.parse(localStorage.getItem(KEY)) || { sem: {}, api: {} }; } catch (e) { return { sem: {}, api: {} }; } };
+  const load = () => { try { return JSON.parse(localStorage.getItem(KEY)) || { sem: {}, api: {}, pres: {} }; } catch (e) { return { sem: {}, api: {}, pres: {} }; } };
   const save = (d) => { try { localStorage.setItem(KEY, JSON.stringify(d)); } catch (e) {} };
   const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
@@ -144,29 +144,104 @@
     return out;
   }
 
+
+  // ================= PRESENSI =================
+  const BLN = { januari:0,februari:1,maret:2,april:3,mei:4,juni:5,juli:6,agustus:7,september:8,oktober:9,november:10,desember:11 };
+  const parseTgl = (s) => { const m = String(s || '').toLowerCase().match(/(\d{1,2})\s+([a-z]+)\s+(\d{4})/); return m && m[2] in BLN ? new Date(+m[3], BLN[m[2]], +m[1]).getTime() : null; };
+  const leafLines = (el) => (el.innerText || '').split('\n').map(s => s.replace(/^[•\-\s]+$/, '').trim()).filter(Boolean);
+
+  function isPresensiList() {
+    const t = [...document.querySelectorAll('table')].find(t => /KODE MATA KULIAH/i.test(T(t)) && /AKSI/i.test(T(t)) && !/STATUS PENGAJUAN/i.test(T(t)));
+    return /PRESENSI/i.test(document.body.innerText.slice(0, 1500)) ? t : null;
+  }
+  function presensiRows() {
+    const t = isPresensiList(); if (!t) return [];
+    return [...t.querySelectorAll('tbody tr')].map(tr => {
+      const td = [...tr.querySelectorAll('td')];
+      return td.length >= 3 ? { kode: T(td[0]), nama: T(td[1]), kelas: T(td[2]), btn: tr.querySelector('button') } : null;
+    }).filter(r => r && r.kode && r.btn);
+  }
+  // Kartu "Jadwal Perkuliahan" + "Status Presensi" di halaman Pertemuan Mata Kuliah
+  function readPertemuan() {
+    const heads = [...document.querySelectorAll('*')].filter(e => e.children.length === 0 && /^Jadwal Perkuliahan$/i.test(T(e)));
+    const items = [];
+    heads.forEach(h => {
+      let card = h.parentElement;
+      for (let i = 0; i < 6 && card && !/Status Presensi/i.test(T(card)); i++) card = card.parentElement;
+      if (!card) return;
+      const txt = leafLines(card).filter(l => !/^SCAN QR$/i.test(l));
+      const iJ = txt.findIndex(l => /^Jadwal Perkuliahan$/i.test(l)), iS = txt.findIndex(l => /^Status Presensi$/i.test(l));
+      if (iJ < 0 || iS < 0) return;
+      const jad = txt.slice(iJ + 1, iS), st = txt.slice(iS + 1);
+      const jenisLine = jad.find(l => /pertemuan/i.test(l)) || '';
+      const ke = (jenisLine.match(/ke\s*-\s*(\d+)/i) || [])[1];
+      const tgl = jad.find(l => parseTgl(l)) || '';
+      const jam = jad.find(l => /\d{2}[.:]\d{2}\s*-\s*\d{2}[.:]\d{2}/.test(l)) || '';
+      const status = (st.find(l => /hadir|absen|belum|izin|sakit/i.test(l)) || '').trim();
+      const tglIn = st.find(l => parseTgl(l)) || '';
+      const jamIn = st.find(l => /WIB/i.test(l)) || '';
+      items.push({ ke: ke ? +ke : null, jenis: /tatap/i.test(jenisLine) ? 'Tatap muka' : /e-?learning/i.test(jenisLine) ? 'E-learning' : '-',
+        tgl, ts: parseTgl(tgl), jam, status, tglIn, tsIn: parseTgl(tglIn), jamIn });
+      if (card) card.dataset.rkSeen = '1';
+    });
+    const title = [...document.querySelectorAll('h1,h2,h3,h4,h5,h6,[class*="title"]')].map(T).find(s => s && s.length < 80 && !/PRESENSI|UNIVERSITAS|Pertemuan Mata Kuliah/i.test(s)) || '';
+    return { title, items };
+  }
+  function klasifikasi(it, now) {
+    const s = it.status.toLowerCase();
+    if (/hadir/.test(s)) return 'hadir';
+    if (/izin|sakit/.test(s)) return 'izin';
+    if (/absen|alpa|alpha/.test(s)) return 'absen';
+    if (it.ts && it.ts + 86400000 <= now) return 'pending';   // tanggal lewat, belum ada catatan
+    return 'upcoming';
+  }
+  function ringkasPresensi(m, now) {
+    const c = { hadir: 0, izin: 0, absen: 0, pending: 0, upcoming: 0 }; let telatSum = 0, telatN = 0;
+    m.items.forEach(it => { const k = klasifikasi(it, now); c[k]++; if (k !== 'upcoming' && k !== 'pending' && it.ts && it.tsIn) { telatSum += Math.max(0, (it.tsIn - it.ts) / 86400000); telatN++; } });
+    const lewat = c.hadir + c.izin + c.absen + c.pending, tercatat = c.hadir + c.izin + c.absen;
+    return { ...c, lewat, tercatat, pct: tercatat ? Math.round((c.hadir + c.izin) / tercatat * 100) : 100, worst: lewat ? Math.round((c.hadir + c.izin) / lewat * 100) : 100, telat: telatN ? +(telatSum / telatN).toFixed(1) : null };
+  }
+  async function waitFor(fn, ms = 10000) { for (let t = 0; t < ms; t += 200) { const v = fn(); if (v) return v; await sleep(200); } return null; }
+
   // ---------- 5) UI ----------
   function mountUI() {
     if (document.getElementById('unpam-rekap')) return;
     const C = { bg: '#0B3954', card: '#12303F', line: '#21506a', text: '#EAF7F6', dim: '#9fc2cc', gold: '#F4E4C1', ocean: '#087E8B', ok: '#5fd0a0', bad: '#ff8a75', warn: '#ffc46b' };
     const fab = document.createElement('button');
-    fab.textContent = '📊'; fab.title = 'Rekap KHS';
-    fab.style.cssText = `position:fixed;right:20px;bottom:20px;width:52px;height:52px;border-radius:50%;border:0;z-index:2147483646;cursor:pointer;font-size:22px;background:linear-gradient(135deg,${C.ocean},${C.bg});color:#fff;box-shadow:0 8px 24px #0006`;
+    fab.textContent = '🌊'; fab.title = 'Rekap Akademik';
+    fab.style.cssText = `position:fixed;left:20px;bottom:20px;width:52px;height:52px;border-radius:50%;border:0;z-index:2147483646;cursor:pointer;font-size:22px;background:linear-gradient(135deg,${C.ocean},${C.bg});color:#fff;box-shadow:0 8px 24px #0006`;
     const p = document.createElement('div'); p.id = 'unpam-rekap';
-    p.style.cssText = `position:fixed;right:20px;bottom:84px;width:560px;max-width:95vw;max-height:82vh;z-index:2147483647;display:none;flex-direction:column;background:${C.bg};color:${C.text};border-radius:16px;overflow:hidden;box-shadow:0 24px 60px #0008;font:13px/1.5 -apple-system,system-ui,sans-serif`;
+    p.style.cssText = `position:fixed;left:20px;bottom:84px;width:580px;max-width:95vw;max-height:82vh;z-index:2147483647;display:none;flex-direction:column;background:${C.bg};color:${C.text};border-radius:16px;overflow:hidden;box-shadow:0 24px 60px #0008;font:13px/1.5 -apple-system,system-ui,sans-serif`;
     const btn = (id, t, primary) => `<button id="${id}" style="${primary ? `background:${C.gold};color:#12303F;font-weight:700` : `background:#ffffff22;color:#fff`};border:0;border-radius:8px;padding:6px 10px;cursor:pointer">${t}</button>`;
-    p.innerHTML = `<div style="display:flex;align-items:center;gap:6px;padding:12px 14px;background:${C.ocean}">
-        <b style="flex:1">📊 Rekap KHS</b>${btn('rk-all', '⚡ Tarik semua semester', true)}${btn('rk-save', '+ Semester ini')}</div>
+    p.innerHTML = `<div style="padding:12px 14px 0;background:linear-gradient(135deg,${C.ocean},${C.bg})">
+        <div style="display:flex;align-items:center;gap:8px"><b style="flex:1;font-size:14px">🌊 Rekap Akademik</b>
+          <span id="rk-actions"></span></div>
+        <div id="rk-tabs" style="display:flex;gap:4px;margin-top:10px">
+          <button data-tab="nilai" style="flex:1;border:0;border-radius:10px 10px 0 0;padding:8px;cursor:pointer;font-weight:600">📊 Nilai & IPK</button>
+          <button data-tab="presensi" style="flex:1;border:0;border-radius:10px 10px 0 0;padding:8px;cursor:pointer;font-weight:600">🗓️ Presensi</button></div></div>
       <div id="rk-st" style="padding:0 14px;font-size:12px;color:${C.dim}"></div>
       <div id="rk-b" style="padding:12px 14px;overflow:auto"></div>`;
     document.body.append(fab, p);
-    fab.onclick = () => { p.style.display = p.style.display === 'none' ? 'flex' : 'none'; render(); };
+    fab.onclick = () => { p.style.display = p.style.display === 'none' ? 'flex' : 'none'; paintTabs(); render(); };
     const B = p.querySelector('#rk-b'), ST = p.querySelector('#rk-st');
     const status = (m, c) => { ST.style.color = c || C.dim; ST.style.padding = m ? '8px 14px 0' : '0 14px'; ST.textContent = m || ''; };
     const onKhsPage = () => !!khsTable() || !!nativeSelect() || !!customTrigger();
+    let tab = localStorage.getItem('unpamRekap.tab') || 'nilai';
+    const A = p.querySelector('#rk-actions');
+    function paintTabs() {
+      p.querySelectorAll('#rk-tabs button').forEach(b => { const on = b.dataset.tab === tab; b.style.background = on ? C.bg : '#ffffff1f'; b.style.color = on ? C.gold : '#ffffffcc'; });
+      A.innerHTML = tab === 'nilai' ? btn('rk-all', '⚡ Tarik semua semester', true) + ' ' + btn('rk-save', '+ Semester ini')
+                                     : btn('rk-pall', '⚡ Tarik semua matkul', true) + ' ' + btn('rk-pone', '+ Matkul ini');
+      bindActions();
+    }
+    p.querySelectorAll('#rk-tabs button').forEach(b => b.onclick = () => { tab = b.dataset.tab; localStorage.setItem('unpamRekap.tab', tab); status(''); paintTabs(); render(); });
 
-    p.querySelector('#rk-all').onclick = async () => {
+
+    function bindActions() {
+      const all = p.querySelector('#rk-all'), sv = p.querySelector('#rk-save');
+      if (all) all.onclick = async () => {
       if (!onKhsPage()) return status('Buka menu Akademik → KHS dulu, baru klik tombol ini.', C.bad);
-      const b = p.querySelector('#rk-all'); b.disabled = true;
+      const b = all; b.disabled = true;
       try {
         status('Membaca daftar semester…');
         const list = await listSemesters();
@@ -187,7 +262,7 @@
       b.disabled = false;
     };
 
-    p.querySelector('#rk-save').onclick = () => {
+      if (sv) sv.onclick = () => {
       const r = readKhsTable();
       if (!r || !r.rows.length) return status('Tabel KHS belum kebaca. Pilih semester dulu sampai tabel muncul.', C.bad);
       const label = prompt('Label semester ini:', ''); if (!label) return;
@@ -195,7 +270,84 @@
       status(`✓ ${label} tersimpan`, C.ok); render();
     };
 
-    function render() {
+
+      const pall = p.querySelector('#rk-pall'), pone = p.querySelector('#rk-pone');
+      if (pone) pone.onclick = () => {
+        const r = readPertemuan();
+        if (!r.items.length) return status('Buka Presensi → ⋮ → Pertemuan Mata Kuliah dulu, tunggu kartunya muncul.', C.bad);
+        const nama = r.title || prompt('Nama matkul:', ''); if (!nama) return;
+        const d = load(); d.pres = d.pres || {}; d.pres[nama] = { nama, kode: (d.pres[nama] || {}).kode || '', at: Date.now(), items: r.items }; save(d);
+        status(`✓ ${nama}: ${r.items.length} pertemuan tersimpan`, C.ok); render();
+      };
+      if (pall) pall.onclick = async () => {
+        if (!isPresensiList()) return status('Buka menu PRESENSI (daftar matkul) dulu, baru klik tombol ini.', C.bad);
+        pall.disabled = true; const d = load(); d.pres = {}; let ok = 0;
+        const total = presensiRows().length;
+        for (let i = 0; i < total; i++) {
+          const row = (await waitFor(() => { const r = presensiRows(); return r.length === total ? r : null; }))?.[i];
+          if (!row) break;
+          status(`(${i + 1}/${total}) ${row.nama}…`);
+          row.btn.click();
+          const item = await waitFor(() => [...document.querySelectorAll('[role="menuitem"], .v-list-item, li, a, div')].find(e => e.children.length <= 3 && /^Pertemuan Mata Kuliah$/i.test(T(e)) && e.getBoundingClientRect().height > 0), 4000);
+          if (!item) { status(`Menu ⋮ ${row.nama} tidak terbaca, dilewati.`, C.warn); document.body.click(); continue; }
+          item.click();
+          const r = await waitFor(() => { const x = readPertemuan(); return x.items.length ? x : null; }, 15000);
+          if (r) { d.pres[row.nama] = { nama: row.nama, kode: row.kode, at: Date.now(), items: r.items }; ok++; save(d); }
+          history.back();
+          await waitFor(() => presensiRows().length === total, 15000);
+          await sleep(600); // jeda sopan
+        }
+        status(`✓ ${ok}/${total} matkul tersimpan.`, ok < total ? C.warn : C.ok); pall.disabled = false; render();
+      };
+    }
+
+    function renderPresensi() {
+      const d = load(); const list = Object.values(d.pres || {}); const now = Date.now();
+      if (!list.length) {
+        B.innerHTML = `<div style="color:${C.dim};line-height:1.7"><b style="color:${C.text}">Cara pakai</b><br>1. Buka menu <b>PRESENSI</b> (daftar matkul).<br>2. Klik <b>⚡ Tarik semua matkul</b>. Script membuka ⋮ → Pertemuan Mata Kuliah satu per satu lalu kembali.<br>3. Kalau ada yang gagal, buka pertemuan matkulnya manual lalu klik <b>+ Matkul ini</b>.<br><br>
+          <span style="color:${C.gold}">Legenda</span><br>🟢 Hadir · 🔴 Absen · 🟡 Belum diinput (tanggal sudah lewat) · ⚪ Belum berlangsung</div>`;
+        return;
+      }
+      const dotC = { hadir: C.ok, izin: '#7fb3ff', absen: C.bad, pending: C.warn, upcoming: '#ffffff33' };
+      const lab = { hadir: 'Hadir', izin: 'Izin/Sakit', absen: 'Absen', pending: 'Belum diinput', upcoming: 'Belum berlangsung' };
+      const S = list.map(m => ({ m, r: ringkasPresensi(m, now) })).sort((a, b) => (b.r.absen * 10 + b.r.pending) - (a.r.absen * 10 + a.r.pending));
+      const tot = S.reduce((a, x) => { ['hadir', 'izin', 'absen', 'pending', 'lewat', 'tercatat'].forEach(k => a[k] += x.r[k]); return a; }, { hadir: 0, izin: 0, absen: 0, pending: 0, lewat: 0, tercatat: 0 });
+      const card = (k, v, c, sub) => `<div style="flex:1;background:${C.card};border-radius:12px;padding:9px 11px"><div style="font-size:11px;color:${C.dim}">${k}</div><b style="font-size:18px;${c ? 'color:' + c : ''}">${v}</b>${sub ? `<div style="font-size:10.5px;color:${C.dim}">${sub}</div>` : ''}</div>`;
+      const pct = tot.tercatat ? Math.round((tot.hadir + tot.izin) / tot.tercatat * 100) : 100;
+      const rawan = S.filter(x => x.r.absen >= 3 || x.r.pct < 75);
+      const waspada = S.filter(x => !rawan.includes(x) && x.r.worst < 75);
+      B.innerHTML = `
+        <div style="display:flex;gap:8px;margin-bottom:10px">
+          ${card('Kehadiran tercatat', pct + '%', pct >= 75 ? C.ok : C.bad, tot.hadir + '/' + tot.tercatat + ' yang sudah diinput')}
+          ${card('Absen', tot.absen, tot.absen ? C.bad : C.ok, 'dicatat dosen')}
+          ${card('Belum diinput', tot.pending, tot.pending ? C.warn : C.ok, 'tanggal sudah lewat')}</div>
+        ${rawan.length ? `<div style="background:#ff8a7522;border:1px solid ${C.bad};border-radius:10px;padding:9px 11px;margin-bottom:10px;font-size:12px">🔴 <b>Rawan syarat kehadiran:</b> ${rawan.map(x => `${x.m.nama} (absen ${x.r.absen}, hadir ${x.r.pct}%)`).join(', ')}. Cek aturan minimal kehadiran untuk ikut UAS, dan minta koreksi ke dosen kalau sebenarnya hadir.</div>` : ''}
+        ${waspada.length ? `<div style="background:#ffc46b1f;border:1px solid ${C.warn};border-radius:10px;padding:9px 11px;margin-bottom:10px;font-size:12px">🟡 <b>Pantau:</b> ${waspada.map(x => `${x.m.nama} (bisa turun ke ${x.r.worst}% kalau ${x.r.pending} yang belum diinput ternyata absen)`).join(', ')}. Tanyakan ke dosen pertemuan mana yang belum diinput.</div>` : ''}
+        <div style="display:flex;gap:12px;flex-wrap:wrap;font-size:11px;color:${C.dim};margin:0 2px 8px">${Object.keys(lab).map(k => `<span><i style="display:inline-block;width:9px;height:9px;border-radius:3px;background:${dotC[k]};margin-right:4px"></i>${lab[k]}</span>`).join('')}</div>
+        ${S.map(({ m, r }) => `<details style="background:${C.card};border-radius:12px;padding:10px 12px;margin:6px 0">
+          <summary style="cursor:pointer;list-style:none">
+            <div style="display:flex;align-items:center;gap:8px"><b style="flex:1;font-size:12.5px">${m.nama}</b>
+              <span style="font-size:11px;color:${r.pct >= 75 ? C.ok : C.bad};font-weight:700">${r.pct}%${r.pending ? ` <span style="color:${C.dim};font-weight:400">(min ${r.worst}%)</span>` : ''}</span></div>
+            <div style="display:flex;gap:3px;flex-wrap:wrap;margin:7px 0 4px">${m.items.map(it => { const k = klasifikasi(it, now); return `<span title="P${it.ke ?? '-'} · ${it.tgl} · ${lab[k]}" style="width:15px;height:15px;border-radius:4px;background:${dotC[k]}"></span>`; }).join('')}</div>
+            <div style="font-size:11px;color:${C.dim}">✅ ${r.hadir} · 🔴 ${r.absen} · 🟡 ${r.pending} belum diinput · ⚪ ${r.upcoming} mendatang${r.telat !== null ? ` · rata-rata diinput H+${r.telat}` : ''}</div>
+          </summary>
+          <table style="width:100%;border-collapse:collapse;font-size:11.5px;margin-top:8px">
+            <tr>${['P', 'Jenis', 'Tanggal', 'Status', 'Diinput'].map(h => `<th style="text-align:left;padding:5px 6px;color:${C.gold};font-size:10.5px;border-bottom:1px solid ${C.line}">${h}</th>`).join('')}</tr>
+            ${m.items.map(it => { const k = klasifikasi(it, now); return `<tr><td style="padding:5px 6px">${it.ke ?? '-'}</td><td style="padding:5px 6px">${it.jenis}</td><td style="padding:5px 6px">${it.tgl}</td><td style="padding:5px 6px;color:${dotC[k]}">${lab[k]}</td><td style="padding:5px 6px;color:${C.dim}">${it.tglIn ? it.tglIn + (it.jamIn ? ' ' + it.jamIn : '') : '-'}</td></tr>`; }).join('')}
+          </table></details>`).join('')}
+        <div style="display:flex;gap:8px;margin-top:10px">
+          <button id="rk-pcsv" style="flex:1;background:${C.card};color:${C.text};border:1px solid ${C.line};border-radius:8px;padding:8px;cursor:pointer">⬇️ CSV Presensi</button>
+          <button id="rk-preset" style="background:none;color:${C.dim};border:1px solid ${C.line};border-radius:8px;padding:8px;cursor:pointer">Reset</button></div>
+        <div style="font-size:10.5px;color:${C.dim};margin-top:8px">"Belum diinput" = tanggal pertemuan sudah lewat tapi statusnya masih Belum Presensi. Bisa karena dosen belum input atau QR/aktivitas belum tercatat.</div>`;
+      B.querySelector('#rk-preset').onclick = () => { if (confirm('Hapus data presensi?')) { const x = load(); x.pres = {}; save(x); render(); } };
+      B.querySelector('#rk-pcsv').onclick = () => {
+        const lines = ['Matkul,Kode,Pertemuan,Jenis,Tanggal,Jam,Status,Kategori,Diinput'];
+        list.forEach(m => m.items.forEach(it => lines.push([m.nama, m.kode, it.ke ?? '', it.jenis, it.tgl, it.jam, it.status, lab[klasifikasi(it, now)], (it.tglIn + ' ' + it.jamIn).trim()].map(v => `"${String(v).replace(/"/g, '""')}"`).join(','))));
+        const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(new Blob(['﻿' + lines.join('\n')], { type: 'text/csv' })), download: 'rekap-presensi-unpam.csv' }); a.click();
+      };
+    }
+    function render() { if (tab === 'presensi') return renderPresensi(); renderNilai(); }
+    function renderNilai() {
       const d = load();
       const key = (l) => { const m = l.match(/(\d{4})\s*\/\s*\d{4}/); const y = m ? +m[1] : 0; return y * 10 + (/genap/i.test(l) ? 2 : 1); };
       const sems = Object.entries(d.sem).sort((a, b) => key(a[0]) - key(b[0]));
@@ -244,7 +396,7 @@
         <div style="font-size:10.5px;color:${C.dim};margin-top:8px">IPK dihitung dari nilai terbaik tiap matkul (A=4 … E=0) × SKS. Aturan ngulang tiap prodi bisa beda, jadi anggap ini peringatan dini, cek tetap ke prodi / PA.</div>`;
 
       B.querySelectorAll('[data-del]').forEach(b => b.onclick = () => { if (!confirm('Hapus ' + b.dataset.del + '?')) return; const x = load(); delete x.sem[b.dataset.del]; save(x); render(); });
-      B.querySelector('#rk-reset').onclick = () => { if (confirm('Hapus semua data rekap?')) { save({ sem: {}, api: {} }); render(); } };
+      B.querySelector('#rk-reset').onclick = () => { if (confirm('Hapus semua data rekap?')) { save({ sem: {}, api: {}, pres: {} }); render(); } };
       B.querySelector('#rk-csv').onclick = () => {
         const head = ['Semester', 'Kode', 'Matkul', 'SKS', 'Kehadiran', 'Tugas', 'UTS', 'UAS', 'Nilai', 'Bobot', 'Catatan'];
         const lines = [head.join(',')];
